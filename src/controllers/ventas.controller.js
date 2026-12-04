@@ -181,7 +181,45 @@ async function responderSiFolioExiste(ventaData, res, next) {
   return true
 }
 
+// PGRST202: la función no existe todavía (no se ha ejecutado sql/registrar_venta_atomica.sql)
+let rpcDisponible = true
+
+// Guarda la venta completa en una sola transacción (ver sql/registrar_venta_atomica.sql):
+// no deja ventas a medias y, si el folio ya existe, completa lo que le falte en vez de
+// rechazarla. Regresa null si la función no está instalada.
+async function registrarVentaAtomica({ ventaData, detalle, pagos, movimientos, credito }) {
+  if (!rpcDisponible) return null
+  const fecha = getLocalISOString()
+  const { data, error } = await supabase.rpc('registrar_venta', {
+    p_venta: { ...ventaData, fecha_venta: ventaData.fecha_venta ?? fecha },
+    p_detalle: detalle ?? [],
+    p_pagos: (pagos ?? []).map((p) => ({ ...p, creado_en: p.creado_en ?? fecha })),
+    p_movimientos: movimientos ?? [],
+    p_credito: credito ?? null,
+  })
+  if (error?.code === 'PGRST202') {
+    rpcDisponible = false
+    console.warn('registrar_venta no existe en la base; se usa el guardado por partes. Ejecuta sql/registrar_venta_atomica.sql')
+    return null
+  }
+  if (error) throw dbError('registrar la venta', error)
+  return data
+}
+
 async function create(req, res, next) {
+  const { detalle, pagos, movimientos, credito, ...ventaData } = req.body
+  try {
+    const resultado = await registrarVentaAtomica({ ventaData, detalle, pagos, movimientos, credito })
+    if (resultado) return res.status(resultado.creada ? 201 : 200).json(resultado.venta)
+  } catch (err) {
+    console.error(`POST /ventas folio=${ventaData.folio ?? '-'} credito=${credito ? 'si' : 'no'}:`, err.cause?.message ?? err.message)
+    return next(err)
+  }
+  return createPorPartes(req, res, next)
+}
+
+// Método anterior, solo mientras no exista la función registrar_venta en la base
+async function createPorPartes(req, res, next) {
   try {
     const { detalle, pagos, movimientos, credito, ...ventaData } = req.body
 
